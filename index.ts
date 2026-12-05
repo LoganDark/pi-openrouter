@@ -53,6 +53,13 @@ function startsFresh(ctx: ExtensionContext): boolean {
 	return !ctx.sessionManager.getBranch().some((entry) => entry.type === 'message')
 }
 
+/// Whether pi emulates this model's tool calls in text (compat.toolCalling).
+/// Models without the field call tools natively.
+function emulatesTools(model: { compat?: unknown } | undefined): boolean {
+	const compat = model?.compat as { toolCalling?: string } | undefined
+	return compat?.toolCalling === 'text'
+}
+
 export default function (pi: ExtensionAPI) {
 	let config: Config = { zdr: false, default: null, routing: {}, presets: [] }
 	let catalog: Catalog | undefined
@@ -80,6 +87,14 @@ export default function (pi: ExtensionAPI) {
 		return ctx.model?.provider === PROVIDER ? ctx.model.id : null
 	}
 
+	/// The catalog for the session's OpenRouter endpoint, created on first use.
+	function ensureCatalog(ctx: ExtensionContext): Catalog {
+		catalog ??= new Catalog(ctx.modelRegistry.getProvider(PROVIDER)?.baseUrl ?? BASE_URL, () =>
+			ctx.modelRegistry.getApiKeyForProvider(PROVIDER)
+		)
+		return catalog
+	}
+
 	function routingOf(model: string | null): Routing {
 		return (model === null ? undefined : config.routing[model]) ?? DEFAULT_ROUTING
 	}
@@ -88,7 +103,15 @@ export default function (pi: ExtensionAPI) {
 		if (!ctx.hasUI) return
 		const model = currentModel(ctx)
 		const { provider, tier } = routingOf(model)
-		const parts = model === null ? [] : [provider === null ? null : providerLabel(provider), tier, config.zdr ? 'zdr' : null].filter((part) => part !== null)
+		const parts =
+			model === null
+				? []
+				: [
+						provider === null ? null : providerLabel(provider),
+						tier,
+						config.zdr ? 'zdr' : null,
+						emulatesTools(ctx.model) ? 'text tools' : null
+					].filter((part) => part !== null)
 		ctx.ui.setStatus(PROVIDER, parts.length > 0 ? ctx.ui.theme.fg('dim', `openrouter: ${parts.join(' · ')}`) : undefined)
 	}
 
@@ -141,10 +164,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		// honors a configured base URL, such as a regional endpoint; the key goes
 		// where pi's own OpenRouter requests send it
-		catalog ??= new Catalog(ctx.modelRegistry.getProvider(PROVIDER)?.baseUrl ?? BASE_URL, () =>
-			ctx.modelRegistry.getApiKeyForProvider(PROVIDER)
-		)
-		const lookups = catalog
+		const lookups = ensureCatalog(ctx)
 
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) =>
 			createPanel({
