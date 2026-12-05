@@ -72,6 +72,13 @@ function openRouterProvider(): Provider {
 	return baseProvider
 }
 
+/// Whether pi emulates this model's tool calls in text (compat.toolCalling).
+/// Models without the field call tools natively.
+function emulatesTools(model: { compat?: unknown } | undefined): boolean {
+	const compat = model?.compat as { toolCalling?: string } | undefined
+	return compat?.toolCalling === 'text'
+}
+
 export default async function (pi: ExtensionAPI) {
 	let config: Config = { zdr: false, default: null, routing: {}, presets: [] }
 	let catalog: Catalog | undefined
@@ -154,7 +161,15 @@ export default async function (pi: ExtensionAPI) {
 		if (!ctx.hasUI) return
 		const model = currentModel(ctx)
 		const { provider, tier } = routingOf(model)
-		const parts = model === null ? [] : [provider === null ? null : providerLabel(provider), tier, config.zdr ? 'zdr' : null].filter((part) => part !== null)
+		const parts =
+			model === null
+				? []
+				: [
+						provider === null ? null : providerLabel(provider),
+						tier,
+						config.zdr ? 'zdr' : null,
+						emulatesTools(ctx.model) ? 'text tools' : null
+					].filter((part) => part !== null)
 		ctx.ui.setStatus(PROVIDER, parts.length > 0 ? ctx.ui.theme.fg('dim', `openrouter: ${parts.join(' · ')}`) : undefined)
 	}
 
