@@ -9,6 +9,11 @@ const TIMEOUT_MS = 15_000
 // want(): lookups in flight at once, and how many more may wait
 const PARALLEL = 4
 const BACKLOG = 40
+// The provider listings carry no ETag or Last-Modified (OpenRouter answers a
+// conditional request with the whole body), so there is no way to ask which of
+// them changed. Preload therefore works by press: the first press of a session
+// fills in the providers the cache lacks, and each press after that asks every
+// provider again, so two presses always fetch everything.
 
 /// One provider's offer of a model.
 export interface Endpoint {
@@ -33,6 +38,14 @@ export interface ProviderInfo {
 /// ZDR-eligible endpoint tags per model id. The flag is true for endpoints
 /// that only qualify when the account allows safety retention.
 export type ZdrIndex = Map<string, Map<string, boolean>>
+
+/// Where the model ids each provider serves survive between sessions. Preload
+/// asks OpenRouter once per provider; keeping the answers is what makes it cost
+/// only what it does not have yet.
+export interface ModelListCache {
+	read(): Map<string, string[]> | undefined
+	write(providers: Map<string, string[]>): void
+}
 
 /// The provider part of an endpoint slug: 'deepinfra' for 'deepinfra/fp8'.
 export function providerSlug(tag: string): string {
@@ -96,6 +109,7 @@ export class Catalog {
 	private readonly key: () => Promise<string | undefined>
 	private readonly endpointLists = new Map<string, Promise<Endpoint[]>>()
 	private readonly modelLists = new Map<string, Promise<string[]>>()
+	private readonly loadedModelLists = new Map<string, string[]>()
 	private readonly loadedEndpoints = new Map<string, Endpoint[]>()
 	private providerList: Promise<ProviderInfo[]> | undefined
 	private zdrIndex: Promise<ZdrIndex> | undefined
@@ -104,11 +118,30 @@ export class Catalog {
 	private readonly wanted: string[] = []
 	private readonly unavailable = new Set<string>()
 	private loading = 0
+	/// how many times preload() ran this session; reset() starts over
+	private presses = 0
+	/// where the provider lists are kept between sessions, if anywhere
+	private readonly listCache: ModelListCache | undefined
+	private saveTimer: ReturnType<typeof setTimeout> | undefined
 
-	/// `key` resolves the OpenRouter API key, if there is one.
-	constructor(baseUrl: string, key: () => Promise<string | undefined>) {
+	/// `key` resolves the OpenRouter API key, if there is one. `listCache` keeps
+	/// the provider lists a preload or an unfold fetches.
+	constructor(baseUrl: string, key: () => Promise<string | undefined>, listCache?: ModelListCache) {
 		this.baseUrl = baseUrl.replace(/\/+$/, '')
 		this.key = key
+		this.listCache = listCache
+		this.loadCachedLists()
+	}
+
+	/// Reads the provider index the cache holds, if it holds one.
+	private loadCachedLists(): void {
+		try {
+			const cached = this.listCache?.read()
+			if (!cached) return
+			for (const [slug, ids] of cached) this.loadedModelLists.set(slug, ids)
+		} catch {
+			// an unreadable cache only costs the requests again
+		}
 	}
 
 	/// Every provider OpenRouter routes to, by slug.
@@ -174,10 +207,86 @@ export class Catalog {
 	/// The ids of the models a provider serves. The filter takes the
 	/// provider's display name; OpenRouter does not match slugs here.
 	modelsOf(provider: ProviderInfo): Promise<string[]> {
+		// preloaded, or cached by an earlier session: no request needed
+		const loaded = this.loadedModelLists.get(provider.slug)
+		if (loaded) return Promise.resolve(loaded)
 		return cached(this.modelLists, provider.slug, async () => {
 			const data = await this.get(`/models?providers=${encodeURIComponent(provider.name)}`)
-			return list(data).flatMap((value) => (isRecord(value) && typeof value['id'] === 'string' ? [value['id']] : []))
+			const ids = list(data).flatMap((value) =>
+				isRecord(value) && typeof value['id'] === 'string' ? [value['id']] : []
+			)
+			this.loadedModelLists.set(provider.slug, ids)
+			this.saveLists()
+			return ids
 		})
+	}
+
+	/// modelsOf() if it already resolved, so a provider's models can be shown and
+	/// searched before the provider is unfolded.
+	peekModelsOf(provider: ProviderInfo): string[] | undefined {
+		return this.loadedModelLists.get(provider.slug)
+	}
+
+	/// Loads the models of every provider ahead of any unfold, so the
+	/// by-provider picker's search reaches models no one opened yet. A few load
+	/// at a time, and `progress` hears about each one.
+	///
+	/// The first press of a session only asks the providers the cache does not
+	/// cover; every press after that asks all of them again, so pressing twice
+	/// always fetches everything. Returns how many provider lists it fetched.
+	async preload(progress: (done: number, total: number) => void): Promise<number> {
+		const providers = await this.providers()
+		// presses after the first refetch all: nothing says which lists changed
+		const refetch = this.presses > 0
+		this.presses++
+		const wanted = refetch ? providers : providers.filter((provider) => !this.loadedModelLists.has(provider.slug))
+		progress(0, wanted.length)
+
+		let done = 0
+		const queue = [...wanted]
+		const run = async (): Promise<void> => {
+			for (let provider = queue.shift(); provider !== undefined; provider = queue.shift()) {
+				if (refetch) {
+					// the old answer is what may be out of date
+					this.modelLists.delete(provider.slug)
+					this.loadedModelLists.delete(provider.slug)
+				}
+				try {
+					await this.modelsOf(provider)
+				} catch {
+					// a provider that failed is asked again when it is unfolded
+				}
+				done++
+				progress(done, wanted.length)
+			}
+		}
+		await Promise.all(Array.from({ length: PARALLEL }, run))
+		// everything this asked for is kept: the requests were the expensive part
+		if (done > 0) this.writeListsNow()
+		return done
+	}
+
+	/// Persists what has been learned soon: a preload learns one list per
+	/// provider, and writing the file for each would be wasteful.
+	private saveLists(): void {
+		if (!this.listCache || this.saveTimer !== undefined) return
+		this.saveTimer = setTimeout(() => {
+			this.saveTimer = undefined
+			this.writeListsNow()
+		}, 500)
+		this.saveTimer.unref?.()
+	}
+
+	private writeListsNow(): void {
+		if (this.saveTimer !== undefined) {
+			clearTimeout(this.saveTimer)
+			this.saveTimer = undefined
+		}
+		try {
+			this.listCache?.write(new Map(this.loadedModelLists))
+		} catch {
+			// a cache that cannot be written only costs the requests again
+		}
 	}
 
 	/// Which endpoints may serve requests that require ZDR. About 1 MB.
@@ -199,6 +308,28 @@ export class Catalog {
 			})
 		}
 		return this.zdrIndex
+	}
+
+	/// Forgets every lookup made so far, e.g. after the cached catalog was
+	/// purged and the model list fetched again. Lookups still in flight finish
+	/// into the fresh maps.
+	reset(): void {
+		if (this.saveTimer !== undefined) {
+			clearTimeout(this.saveTimer)
+			this.saveTimer = undefined
+		}
+		this.endpointLists.clear()
+		this.modelLists.clear()
+		this.loadedEndpoints.clear()
+		this.providerList = undefined
+		this.zdrIndex = undefined
+		this.loadedZdr = undefined
+		this.wanted.length = 0
+		this.unavailable.clear()
+		this.loadedModelLists.clear()
+		// a new model list starts over: its first preload fills in what it lacks
+		this.presses = 0
+		this.loadCachedLists()
 	}
 
 	/// endpoints() if it already resolved; for render paths, which cannot wait

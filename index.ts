@@ -4,6 +4,7 @@
 // remembered until changed; model + provider + tier can be saved as a preset.
 //
 //   /openrouter                              open the panel
+//   /openrouter purge                        drop the cached model list, fetch it again
 //   /openrouter <model> [provider] [tier]    route directly; tab completes presets
 //     provider: auto, auto:price, auto:throughput, auto:latency or a slug
 //     tier:     auto, default, flex, priority, ultrafast, ...
@@ -13,9 +14,17 @@
 // provider.only / provider.sort / provider.zdr and service_tier. They are
 // also kept as the settings applied last, so a session that starts with no
 // history begins with them. State lives in <agent dir>/openrouter.json.
+//
+// The models themselves come from OpenRouter: pi's snapshot of them, taken
+// when pi was built, and pi.dev's overlay of that snapshot are replaced by the
+// list the extension fetched. It keeps that list, and which provider serves
+// which of its models, in <agent dir>/openrouter-models.json.
 
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent'
+import type { AnyModel, Api, Model, Provider } from '@earendil-works/pi-ai'
+import { builtinProviders } from '@earendil-works/pi-ai/providers/all'
 import { Catalog } from './api.ts'
+import { fetchModels, modelsCachePath, readModelsCache, writeModelsCache, writeProviders } from './models.ts'
 import {
 	type Config,
 	configPath,
@@ -53,9 +62,42 @@ function startsFresh(ctx: ExtensionContext): boolean {
 	return !ctx.sessionManager.getBranch().some((entry) => entry.type === 'message')
 }
 
-export default function (pi: ExtensionAPI) {
+/// OpenRouter's provider as pi built it: its auth, its streaming and image and
+/// classifier implementations. Only the models are replaced.
+let baseProvider: Provider | undefined
+function openRouterProvider(): Provider {
+	baseProvider ??= builtinProviders().find((provider) => provider.id === PROVIDER)
+	if (!baseProvider) throw new Error(`pi has no ${PROVIDER} provider`)
+	return baseProvider
+}
+
+export default async function (pi: ExtensionAPI) {
 	let config: Config = { zdr: false, default: null, routing: {}, presets: [] }
 	let catalog: Catalog | undefined
+
+	/// Makes a fetched list the models pi serves for OpenRouter.
+	function serve(models: AnyModel[]): void {
+		const chat = models.filter((model): model is Model<Api> => (model.type ?? 'chat') === 'chat')
+		pi.registerProvider({ ...openRouterProvider(), getModels: () => chat, getAllModels: () => models })
+	}
+
+	// The cache keeps startup off the network; the first run has none, so it asks
+	// OpenRouter rather than falling back on pi's snapshot.
+	let cached: AnyModel[] | undefined
+	try {
+		cached = readModelsCache()?.models
+	} catch {
+		// an unreadable cache is fetched over below
+	}
+	if (cached) {
+		serve(cached)
+	} else {
+		try {
+			serve(writeModelsCache(await fetchModels(BASE_URL, undefined)).models)
+		} catch {
+			// offline on the first run: pi's own OpenRouter models stand in until a purge
+		}
+	}
 
 	function load(ctx: ExtensionContext): void {
 		try {
@@ -78,6 +120,29 @@ export default function (pi: ExtensionAPI) {
 	/// The session's model id if OpenRouter serves it.
 	function currentModel(ctx: ExtensionContext): string | null {
 		return ctx.model?.provider === PROVIDER ? ctx.model.id : null
+	}
+
+	/// The OpenRouter models pi can use.
+	function availableModels(ctx: ExtensionContext): Model<Api>[] {
+		return ctx.modelRegistry.getAvailable().filter((model) => model.provider === PROVIDER)
+	}
+
+	/// The catalog for the session's OpenRouter endpoint, created on first use.
+	/// Its provider lists live in the model cache, so a preload costs what it
+	/// asks OpenRouter only once.
+	function ensureCatalog(ctx: ExtensionContext): Catalog {
+		catalog ??= new Catalog(
+			ctx.modelRegistry.getProvider(PROVIDER)?.baseUrl ?? BASE_URL,
+			() => ctx.modelRegistry.getApiKeyForProvider(PROVIDER),
+			{
+				read: () => {
+					const cache = readModelsCache()
+					return cache ? new Map(Object.entries(cache.providers ?? {})) : undefined
+				},
+				write: (providers) => writeProviders(providers)
+			}
+		)
+		return catalog
 	}
 
 	function routingOf(model: string | null): Routing {
@@ -133,18 +198,34 @@ export default function (pi: ExtensionAPI) {
 		if (await apply(ctx, target)) ctx.ui.notify(`openrouter: ${presetLabel(target)}`, 'info')
 	}
 
+	/// Drops the cached model list, asks OpenRouter for it again and serves the
+	/// answer, so models published since the cache was written become selectable
+	/// without a restart.
+	async function refreshCatalog(ctx: ExtensionContext): Promise<void> {
+		const path = modelsCachePath()
+		try {
+			const baseUrl = ctx.modelRegistry.getProvider(PROVIDER)?.baseUrl ?? BASE_URL
+			const key = await ctx.modelRegistry.getApiKeyForProvider(PROVIDER)
+			const models = await fetchModels(baseUrl, key)
+			writeModelsCache(models)
+			serve(models)
+			// every lookup described the old list: providers, endpoints, ZDR
+			catalog?.reset()
+			ctx.ui.notify(`openrouter: cached ${models.length} models in ${path}`, 'info')
+		} catch (error) {
+			ctx.ui.notify(`openrouter: cannot fetch ${path}: ${messageOf(error)}`, 'error')
+		}
+	}
+
 	async function openPanel(ctx: ExtensionCommandContext): Promise<void> {
-		const models = ctx.modelRegistry.getAvailable().filter((model) => model.provider === PROVIDER)
-		if (models.length === 0) {
+		const models = () => availableModels(ctx)
+		if (models().length === 0) {
 			ctx.ui.notify('openrouter: no OpenRouter models available; use /login openrouter', 'warning')
 			return
 		}
 		// honors a configured base URL, such as a regional endpoint; the key goes
 		// where pi's own OpenRouter requests send it
-		catalog ??= new Catalog(ctx.modelRegistry.getProvider(PROVIDER)?.baseUrl ?? BASE_URL, () =>
-			ctx.modelRegistry.getApiKeyForProvider(PROVIDER)
-		)
-		const lookups = catalog
+		const lookups = ensureCatalog(ctx)
 
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) =>
 			createPanel({
@@ -164,6 +245,7 @@ export default function (pi: ExtensionAPI) {
 					})
 					showStatus(ctx)
 				},
+				refreshCatalog: () => refreshCatalog(ctx),
 				savePreset: (preset) => {
 					update(ctx, (next) => {
 						if (!next.presets.some((other) => samePreset(other, preset))) next.presets.push(preset)
@@ -231,7 +313,9 @@ export default function (pi: ExtensionAPI) {
 			// another session may have saved presets or routing since
 			load(ctx)
 			const words = args.trim().split(/\s+/).filter(Boolean)
-			if (words.length > 0) {
+			if (words[0] === 'purge' && words.length === 1) {
+				await refreshCatalog(ctx)
+			} else if (words.length > 0) {
 				await applyArgs(ctx, words)
 			} else if (ctx.mode === 'tui') {
 				await openPanel(ctx)

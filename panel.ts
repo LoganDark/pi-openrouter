@@ -21,6 +21,7 @@ import {
 	wrapTextWithAnsi
 } from '@earendil-works/pi-tui'
 import { admits, type Catalog, type Endpoint, providerSlug, tiersOffered } from './api.ts'
+import { modelsCachePath, readModelsCache } from './models.ts'
 import {
 	type Preset,
 	presetLabel,
@@ -39,19 +40,24 @@ export interface PanelHost {
 	theme: Theme
 	keybindings: KeybindingsManager
 	catalog: Catalog
-	/// the OpenRouter models pi can use
-	models: Model<Api>[]
+	/// the OpenRouter models pi can use, read again whenever a picker opens: a
+	/// purge may have replaced them
+	models: () => Model<Api>[]
 	/// `model` is null while the session's model is not an OpenRouter one
 	current: () => { model: string | null; routing: Routing; zdr: boolean; presets: Preset[] }
 	/// switches to the model and routes it as given; false if that failed
 	apply: (target: Preset) => Promise<boolean>
 	setZdr: (zdr: boolean) => void
+	/// drops the cached model list and fetches it again; never rejects
+	refreshCatalog: () => Promise<void>
 	savePreset: (preset: Preset) => void
 	deletePreset: (preset: Preset) => void
 	close: () => void
 }
 
 type View = 'provider' | 'model'
+
+const PROVIDER = 'openrouter'
 
 const SORT_HINTS: Record<(typeof SORTS)[number], string> = {
 	price: 'lowest price first',
@@ -76,6 +82,19 @@ function keyLabel(keybindings: KeybindingsManager, ...ids: Keybinding[]): string
 		? modifiers + keys.map((key) => key.name).join('/')
 		: keys.map((key) => key.modifiers + key.name).join('/')
 	return process.platform === 'darwin' ? label.replace(/\balt\+/g, 'option+') : label
+}
+
+function messageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error)
+}
+
+/// 'just now', '12m ago', '3h ago', '2d ago'.
+function elapsed(ms: number): string {
+	const minutes = Math.floor(ms / 60_000)
+	if (minutes < 1) return 'just now'
+	if (minutes < 60) return `${minutes}m ago`
+	const hours = Math.floor(minutes / 60)
+	return hours < 24 ? `${hours}h ago` : `${Math.floor(hours / 24)}d ago`
 }
 
 function dollars(price: number): string {
@@ -246,6 +265,13 @@ class Panel extends Container implements Focusable {
 	private picker: (Component & Partial<Focusable>) | undefined
 	/// an apply() is in flight; further choices wait for it
 	private busy = false
+	/// the cache is being fetched or preloaded; neither runs twice
+	private fetching = false
+	private preloading = false
+	/// why the last preload failed, until the next one starts
+	private preloadFailure: string | undefined
+	/// what to say after a preload that found nothing left to fetch
+	private preloadHint: string | undefined
 	private hasFocus = false
 
 	constructor(host: PanelHost) {
@@ -296,7 +322,22 @@ class Panel extends Container implements Focusable {
 				currentValue: '',
 				submenu: (_value, done) => this.openPresets(done)
 			},
-			this.saveItem
+			this.saveItem,
+			{
+				id: 'preload',
+				label: 'Preload',
+				description:
+					'Load the models of every provider now, so the by-provider picker finds models under providers you have not unfolded. The first press fetches the providers that are missing; press it again to fetch every provider again',
+				currentValue: '',
+				values: ['preload']
+			},
+			{
+				id: 'cache',
+				label: 'Purge cache',
+				description: `Delete the OpenRouter model list cached in ${modelsCachePath()} and fetch it again`,
+				currentValue: '',
+				values: ['purge']
+			}
 		]
 
 		this.list = new SettingsList(
@@ -388,6 +429,8 @@ class Panel extends Container implements Focusable {
 		this.list.updateValue('tier', tierLabel(routing.tier))
 		this.list.updateValue('zdr', String(zdr))
 		this.list.updateValue('presets', presets.length === 0 ? 'none' : `${presets.length} saved`)
+		this.list.updateValue('preload', this.preloadLabel())
+		this.list.updateValue('cache', this.cacheLabel())
 
 		// one value: enter saves instead of cycling, as Apply does in /settings' theme menu
 		const preset = model === null ? undefined : { model, ...routing }
@@ -408,8 +451,83 @@ class Panel extends Container implements Focusable {
 		} else if (id === 'save' && model !== null) {
 			const preset = { model, ...routing }
 			if (!presets.some((other) => samePreset(other, preset))) this.host.savePreset(preset)
+		} else if (id === 'preload') {
+			// the rows show either button's progress until it settles
+			void this.preload()
+			return
+		} else if (id === 'cache') {
+			void this.refreshCatalog()
+			return
 		}
 		this.refresh()
+	}
+
+	/// What the cached model list holds, as the row shows it.
+	private cacheLabel(): string {
+		try {
+			const cached = readModelsCache()
+			if (!cached) return 'none'
+			const models = `${cached.models.length} model${cached.models.length === 1 ? '' : 's'}`
+			return `${models} · ${elapsed(Date.now() - cached.checkedAt)}`
+		} catch {
+			return 'unreadable'
+		}
+	}
+
+	private preloadLabel(): string {
+		if (this.preloading) return 'loading…'
+		if (this.preloadFailure) return this.preloadFailure
+		let lists: Record<string, string[]>
+		try {
+			lists = readModelsCache()?.providers ?? {}
+		} catch {
+			return 'unreadable'
+		}
+		const providers = Object.keys(lists).length
+		if (providers === 0) return 'nothing loaded'
+		const models = Object.values(lists).reduce((total, ids) => total + ids.length, 0)
+		const summary = `${providers} providers · ${models} models`
+		return this.preloadHint ? `${summary} · ${this.preloadHint}` : summary
+	}
+
+	private async preload(): Promise<void> {
+		if (this.preloading) return
+		this.preloading = true
+		this.preloadFailure = undefined
+		this.preloadHint = undefined
+		this.list.updateValue('preload', 'loading…')
+		this.host.tui.requestRender()
+		try {
+			const fetched = await this.host.catalog.preload((done, total) => {
+				this.list.updateValue('preload', `loading ${done}/${total}…`)
+				this.host.tui.requestRender()
+			})
+			// nothing was missing: the next press is the one that asks again
+			if (fetched === 0) this.preloadHint = 'press again to fetch them all'
+		} catch (error) {
+			// the row says what went wrong until the next attempt
+			this.preloadFailure = messageOf(error)
+		} finally {
+			this.preloading = false
+		}
+		this.refresh()
+		this.host.tui.requestRender()
+	}
+
+	private async refreshCatalog(): Promise<void> {
+		if (this.fetching) return
+		this.fetching = true
+		this.list.updateValue('cache', 'fetching…')
+		this.host.tui.requestRender()
+		try {
+			await this.host.refreshCatalog()
+		} catch {
+			// the extension reports the failure itself, with the path it tried
+		} finally {
+			this.fetching = false
+		}
+		this.refresh()
+		this.host.tui.requestRender()
 	}
 
 	private show<C extends Component & Partial<Focusable>>(picker: C): C {
@@ -508,7 +626,7 @@ class Panel extends Container implements Focusable {
 	private fillModels(tree: TreeList<Preset>): void {
 		const { theme, catalog } = this.host
 		const current = this.host.current().model
-		const models = [...this.host.models].sort(
+		const models = [...this.host.models()].sort(
 			(a, b) => Number(b.id === current) - Number(a.id === current) || a.id.localeCompare(b.id)
 		)
 		tree.setRoots(
@@ -615,46 +733,53 @@ class Panel extends Container implements Focusable {
 	/// By provider: every provider, each unfolding into the models it serves.
 	private fillProviders(tree: TreeList<Preset>): void {
 		const { theme, catalog, tui } = this.host
-		const known = new Map(this.host.models.map((model) => [model.id, model]))
+		const known = new Map(this.host.models().map((model) => [model.id, model]))
 		const pinned = () => {
 			const { model, routing } = this.host.current()
 			const slug = slugOf(routing.provider)
 			return { model, provider: slug === null ? null : providerSlug(slug) }
 		}
 
+		// the models of a provider that preload or an earlier unfold already
+		// loaded, so search reaches them without unfolding every provider
+		const rowsOf = (slug: string, ids: string[]): TreeNode<Preset>[] =>
+			ids.flatMap((id): TreeNode<Preset>[] => {
+				const model = known.get(id)
+				if (!model) return []
+				return [
+					{
+						id: `p:${slug}/${id}`,
+						text: `${id} ${model.name}`,
+						// every service tier this provider sells for the model
+						render: () =>
+							`${id}${model.name === id ? '' : theme.fg('dim', ` (${model.name})`)}${this.figures(id, (all) =>
+								all.filter((endpoint) => admits(slug, endpoint))
+							)}`,
+						value: { model: id, provider: slug, tier: null },
+						active: () => pinned().model === id && pinned().provider === slug
+					}
+				]
+			})
+
 		tree.setMessage('Loading providers…')
 		catalog.providers().then(
 			(providers) => {
 				const focus = pinned().provider
-				tree.setRoots(
-					providers.map((provider) => ({
+				const nodes: TreeNode<Preset>[] = providers.map((provider) => {
+					const loaded = catalog.peekModelsOf(provider)
+					const rows = loaded === undefined ? undefined : rowsOf(provider.slug, loaded)
+					return {
 						id: `p:${provider.slug}`,
 						text: `${provider.slug} ${provider.name}`,
 						render: () =>
 							`${provider.slug}${distinct(provider.name, provider.slug) ? theme.fg('muted', ` (${provider.name})`) : ''}`,
 						active: () => pinned().provider === provider.slug,
 						emptyText: 'serves no model you can use',
-						load: async () =>
-							(await catalog.modelsOf(provider)).flatMap((id): TreeNode<Preset>[] => {
-								const model = known.get(id)
-								if (!model) return []
-								return [
-									{
-										id: `p:${provider.slug}/${id}`,
-										text: `${id} ${model.name}`,
-										// every service tier this provider sells for the model
-										render: () =>
-											`${id}${model.name === id ? '' : theme.fg('dim', ` (${model.name})`)}${this.figures(id, (all) =>
-												all.filter((endpoint) => admits(provider.slug, endpoint))
-											)}`,
-										value: { model: id, provider: provider.slug, tier: null },
-										active: () => pinned().model === id && pinned().provider === provider.slug
-									}
-								]
-							})
-					})),
-					focus === null ? undefined : `p:${focus}`
-				)
+						load: async () => rows ?? rowsOf(provider.slug, await catalog.modelsOf(provider)),
+						...(rows && rows.length > 0 ? { children: rows } : {})
+					}
+				})
+				tree.setRoots(nodes, focus === null ? undefined : `p:${focus}`)
 				tui.requestRender()
 			},
 			(error: unknown) => {
