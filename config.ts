@@ -11,8 +11,8 @@ export const SORTS = ['price', 'throughput', 'latency'] as const
 /// How requests for one model are routed.
 export interface Routing {
 	/// null: OpenRouter's default routing. 'auto:<sort>': any provider, tried
-	/// in that order. Otherwise an endpoint slug for provider.only, such as
-	/// 'openai' or 'deepinfra/fp8'.
+	/// in that order. Otherwise an endpoint tag for provider.only, such as
+	/// 'openai', 'deepinfra/fp8' or a tier endpoint like 'openai/fast'.
 	provider: string | null
 	/// service_tier to request; null sends none
 	tier: string | null

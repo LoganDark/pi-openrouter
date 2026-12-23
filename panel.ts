@@ -661,7 +661,10 @@ class Panel extends Container implements Focusable {
 			const admitted = endpoints.filter((endpoint) => admits(slug, endpoint))
 			const parts = [...lead, prices(admitted), speeds(admitted)].filter(Boolean).map(muted)
 			const tiers = tiersOffered(endpoints, slug)
-			if (tiers.length > 0) parts.push(theme.fg('warning', tiers.join(' ')))
+			if (tiers.length > 0) {
+				const only = admitted.length > 0 && admitted.every((endpoint) => endpoint.tier !== null)
+				parts.push(theme.fg('warning', `${tiers.join(' ')}${only ? ' only' : ''}`))
+			}
 			const eligible = catalog.peekZdr()?.get(model)
 			const retention = admitted.flatMap((endpoint) => eligible?.get(endpoint.tag) ?? [])
 			if (retention.includes(false)) parts.push(theme.fg('success', 'zdr'))
@@ -704,24 +707,27 @@ class Panel extends Container implements Focusable {
 				value: { model, provider: slug, tier: group.standard.length === 0 ? (offer?.tier ?? null) : null },
 				active: active(slug)
 			}
-			if (group.standard.length <= 1) {
+			const pinned = [...group.standard, ...group.tiered]
+			if (pinned.length <= 1) {
 				const describe = details(slug, [...lead, offer?.quantization ?? ''])
 				node.render = () => `${cell(slug, width, slug)}  ${describe()}`
 				return node
 			}
 
-			// several variants or regions: the provider row admits them all, its children pin one
-			const describe = details(slug, [...lead, `${group.standard.length} endpoints`])
-			const tags = columnWidth(group.standard.map((endpoint) => endpoint.tag))
+			// several variants, regions or service tiers: the provider row admits them
+			// all, its children pin one endpoint (which keeps OpenRouter from falling
+			// back off a pinned service-tier endpoint)
+			const describe = details(slug, [...lead, `${pinned.length} endpoints`])
+			const tags = columnWidth(pinned.map((endpoint) => endpoint.tag))
 			node.render = () => `${cell(slug, width, slug)}  ${describe()}`
 			node.open = true
-			node.children = group.standard.map((endpoint) => {
+			node.children = pinned.map((endpoint) => {
 				const one = details(endpoint.tag, [endpoint.quantization ?? ''])
 				return {
 					id: `m:${model}/${slug}/${endpoint.tag}`,
 					text: `${endpoint.tag} ${name}`,
 					render: () => `${cell(endpoint.tag, tags, endpoint.tag)}  ${one()}`,
-					value: { model, provider: endpoint.tag, tier: null },
+					value: { model, provider: endpoint.tag, tier: endpoint.tier },
 					active: active(endpoint.tag)
 				}
 			})
@@ -798,7 +804,12 @@ class Panel extends Container implements Focusable {
 
 		const slug = slugOf(routing.provider)
 		const current = tierLabel(routing.tier)
-		const menu = new Menu(theme, keybindings, 'Service Tier', `${model} via ${providerLabel(routing.provider)}`)
+		const menu = new Menu(
+			theme,
+			keybindings,
+			'Service Tier',
+			`${model} via ${providerLabel(routing.provider)} · service_tier falls back to standard; pick an endpoint tag under Provider to forbid fallback`
+		)
 		const item = (value: string, description: string): SelectItem => ({
 			value,
 			label: `${value === current ? '✓ ' : '  '}${value}`,
@@ -815,13 +826,30 @@ class Panel extends Container implements Focusable {
 			const serving = (tier: string | null) =>
 				(endpoints ?? []).filter((endpoint) => endpoint.tier === tier && admits(slug, endpoint))
 			const standard = serving(null)
+			// a slug that names one service-tier endpoint offers only that tier
+			const pinned = endpoints?.find((endpoint) => endpoint.tag === slug)?.tier ?? null
 			const items = [
-				item('auto', 'send no service_tier; OpenRouter routes as usual'),
-				item('default', standard.length > 0 ? `standard tier  ${figures(standard)}` : 'pin the standard tier'),
-				...(endpoints ? tiersOffered(endpoints, slug).map((tier) => item(tier, figures(serving(tier)))) : unknown)
+				...(pinned === null
+					? [
+							item('auto', 'send no service_tier; OpenRouter routes as usual'),
+							item(
+								'default',
+								standard.length > 0 ? `standard tier  ${figures(standard)}` : 'pin the standard tier'
+							)
+						]
+					: []),
+				...(endpoints
+					? tiersOffered(endpoints, slug)
+							.filter((tier) => pinned === null || tier === pinned)
+							.map((tier) => item(tier, `${figures(serving(tier))}${pinned === null ? '' : '  only'}`))
+					: unknown)
 			]
 			if (!items.some((other) => other.value === current)) {
-				items.push(item(current, 'not sold by this provider for this model'))
+				const why =
+					pinned === null
+						? 'not sold by this provider for this model'
+						: `the pinned endpoint serves only ${pinned}`
+				items.push(item(current, why))
 			}
 			menu.setItems(items, current)
 		}

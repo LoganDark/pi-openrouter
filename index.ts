@@ -6,7 +6,8 @@
 //   /openrouter                              open the panel
 //   /openrouter purge                        drop the cached model list, fetch it again
 //   /openrouter <model> [provider] [tier]    route directly; tab completes presets
-//     provider: auto, auto:price, auto:throughput, auto:latency or a slug
+//     provider: auto, auto:price, auto:throughput, auto:latency or a slug;
+//               a tier endpoint tag such as openai/fast pins only that endpoint
 //     tier:     auto, default, flex, priority, ultrafast, ...
 //     a model alone keeps the routing it had last
 //
